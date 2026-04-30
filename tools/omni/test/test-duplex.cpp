@@ -118,7 +118,9 @@ static void duplex_test_case(struct omni_context * ctx_omni,
     int listen_count = 0;
     double total_prefill_s = 0;
     double total_decode_s = 0;
+    double total_serial_drain_s = 0;
     int chunks_completed = 0;
+    const bool serial_drain = std::getenv("OMNI_DUPLEX_SERIAL_DRAIN") != nullptr;
 
     for (int il = 0; il < cnt; ++il) {
         if (g_is_interrupted) {
@@ -192,12 +194,32 @@ static void duplex_test_case(struct omni_context * ctx_omni,
             speak_count++;
         }
 
+        double serial_drain_dt = 0.0;
+        if (serial_drain && ctx_omni->async && ctx_omni->use_tts) {
+            auto drain_t0 = std::chrono::high_resolution_clock::now();
+            int idle_count = 0;
+            for (int i = 0; i < 1200; ++i) {
+                if (omni_tts_queues_empty(ctx_omni) && ctx_omni->active_t2w_compute.load() == 0) {
+                    idle_count++;
+                    if (idle_count >= 10) {
+                        break;
+                    }
+                } else {
+                    idle_count = 0;
+                }
+                usleep(100000);
+            }
+            auto drain_t1 = std::chrono::high_resolution_clock::now();
+            serial_drain_dt = std::chrono::duration<double>(drain_t1 - drain_t0).count();
+        }
+
         total_prefill_s += prefill_dt;
         total_decode_s += decode_dt;
+        total_serial_drain_s += serial_drain_dt;
         chunks_completed++;
 
-        printf("  prefill: %.3f s | decode: %.3f s | total: %.3f s | n_past: %d\n",
-               prefill_dt, decode_dt, prefill_dt + decode_dt, ctx_omni->n_past);
+        printf("  prefill: %.3f s | decode: %.3f s | drain: %.3f s | total: %.3f s | n_past: %d\n",
+               prefill_dt, decode_dt, serial_drain_dt, prefill_dt + decode_dt + serial_drain_dt, ctx_omni->n_past);
         if (ended_listen) {
             printf("  决策: <|listen|>\n");
         } else {
@@ -218,6 +240,7 @@ static void duplex_test_case(struct omni_context * ctx_omni,
     printf("  总耗时:      %.3f s\n", total_dt);
     printf("  avg prefill: %.1f ms\n", chunks_completed > 0 ? total_prefill_s / chunks_completed * 1000.0 : 0);
     printf("  avg decode:  %.1f ms\n", chunks_completed > 0 ? total_decode_s / chunks_completed * 1000.0 : 0);
+    printf("  avg drain:   %.1f ms\n", chunks_completed > 0 ? total_serial_drain_s / chunks_completed * 1000.0 : 0);
     printf("  avg/chunk:   %.1f ms\n", chunks_completed > 0 ? total_dt / chunks_completed * 1000.0 : 0);
     printf("  speak: %d | listen: %d\n", speak_count, listen_count);
     printf("  最终 n_past: %d\n", ctx_omni->n_past);
@@ -244,6 +267,7 @@ static void show_usage(const char * prog_name) {
         "  --no-tts            禁用 TTS\n"
         "  --omni              启用 omni 模式 (audio+vision, media_type=2)\n"
         "  --test <prefix> <n> 指定测试数据前缀和 chunk 数量\n"
+        "  --token2wav-device <dev> 设置 token2mel 设备 (默认: macOS cpu, 其它 gpu)\n"
         "  -o <dir>            输出目录 (默认: ./tools/omni/output)\n"
         "  -h, --help          显示帮助\n\n"
         "Example:\n"
@@ -272,6 +296,11 @@ int main(int argc, char ** argv) {
     bool run_test = false;
     std::string test_prefix;
     int test_count = 0;
+#if defined(__APPLE__)
+    std::string token2wav_device = "cpu";
+#else
+    std::string token2wav_device = "gpu";
+#endif
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -295,6 +324,7 @@ int main(int argc, char ** argv) {
             test_prefix = argv[++i];
             test_count = std::atoi(argv[++i]);
         }
+        else if (arg == "--token2wav-device" && i + 1 < argc) { token2wav_device = argv[++i]; }
         else {
             fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
             show_usage(argv[0]);
@@ -364,11 +394,12 @@ int main(int argc, char ** argv) {
     printf("  GPU layers: %d\n", n_gpu_layers);
     printf("  Output dir: %s\n", output_dir.c_str());
     printf("  Ref audio: %s\n", ref_audio_path.c_str());
+    printf("  Token2Wav device: %s\n", token2wav_device.c_str());
     printf("  Mode: DUPLEX\n");
 
     // 关键: duplex_mode=true
     auto ctx_omni = omni_init(&params, media_type, use_tts, tts_bin_dir,
-                              /*tts_gpu_layers=*/-1, /*token2wav_device=*/"cpu",
+                              /*tts_gpu_layers=*/-1, /*token2wav_device=*/token2wav_device,
                               /*duplex_mode=*/true,
                               /*existing_model=*/nullptr, /*existing_ctx=*/nullptr,
                               /*base_output_dir=*/output_dir);

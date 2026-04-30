@@ -61,6 +61,7 @@ struct T2WOut {
     bool is_final = false;  // Whether this is the final chunk (turn end)
     bool is_chunk_end = false;  // Whether this is the end of a TTS chunk (flush buffer, but not final)
     int round_idx = -1;  // 🔧 [修复目录同步] 轮次索引，由 TTS 线程设置，T2W 线程使用此值确定输出目录
+    std::chrono::steady_clock::time_point enqueue_time = std::chrono::steady_clock::now();
 };
 
 struct T2WThreadInfo {
@@ -372,6 +373,11 @@ struct omni_context {
     std::vector<int32_t> token2wav_buffer;
     int token2wav_wav_idx = 0;  // 输出 WAV 文件计数器
     int wav_turn_base = 0;      // 每轮对话结束时 +1000，用于区分不同轮次的 WAV 文件
+    std::string token2wav_device_effective; // 实际用于 token2mel 的设备
+    std::atomic<int> active_prefill{0};
+    std::atomic<int> active_decode{0};
+    std::atomic<int> active_t2w_compute{0};
+    std::mutex t2w_gpu_schedule_mtx;
     
     // 🔧 [单工模式] 当前轮次索引（用于创建 round_000、round_001 等子目录）
     int simplex_round_idx = 0;

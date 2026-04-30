@@ -3409,6 +3409,23 @@ std::atomic<bool> llm_thread_running(true);
 std::atomic<bool> tts_thread_running(true);
 std::atomic<bool> t2w_thread_running(true);
 
+struct OmniAtomicScope {
+    std::atomic<int> & counter;
+    explicit OmniAtomicScope(std::atomic<int> & c) : counter(c) {
+        counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~OmniAtomicScope() {
+        counter.fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+
+static bool omni_t2w_gpu_schedule_wait_idle_enabled(const omni_context * ctx_omni) {
+    const char * schedule_env = getenv("OMNI_T2W_GPU_SCHEDULE");
+    return ctx_omni && ctx_omni->duplex_mode &&
+           schedule_env && std::string(schedule_env) == "wait_idle" &&
+           ctx_omni->token2wav_device_effective.find("gpu") != std::string::npos;
+}
+
 // 读取 omni_output 互斥
 std::mutex buffer_mutex;
 
@@ -3774,7 +3791,12 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             
             // Device configuration - 使用 omni_init 传入的 token2wav_device 参数
             // 格式: "gpu", "gpu:0", "gpu:1", "cpu"
-            std::string device_token2mel = token2wav_device;
+            const char * t2w_dev_env = getenv("OMNI_T2W_DEVICE");
+            std::string device_token2mel = (t2w_dev_env && *t2w_dev_env) ? std::string(t2w_dev_env) : token2wav_device;
+            ctx_omni->token2wav_device_effective = device_token2mel;
+            if (t2w_dev_env && *t2w_dev_env) {
+                print_with_timestamp("Token2Wav: token2mel device overridden by OMNI_T2W_DEVICE=%s\n", t2w_dev_env);
+            }
 
             // Vocoder 设备策略：
             //   CUDA: vocoder 跟随 token2wav_device（GPU），因为 CUDA kernel launch 开销低
@@ -3808,17 +3830,27 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 use_prompt_bundle = f1.good() && f2.good() && f3.good();
             }
             
+            int token2wav_n_timesteps = 5;
+            if (const char * nt_env = getenv("OMNI_T2W_N_TIMESTEPS")) {
+                const int nt = atoi(nt_env);
+                if (nt > 0) {
+                    token2wav_n_timesteps = nt;
+                }
+                print_with_timestamp("Token2Wav: n_timesteps=%d (OMNI_T2W_N_TIMESTEPS=%s)\n",
+                                     token2wav_n_timesteps, nt_env);
+            }
+
             bool init_ok = false;
             // 优先级: prompt_cache.gguf > prompt_bundle (实时计算 fallback)
             print_with_timestamp("Token2Wav: using prompt_cache from %s\n", prompt_cache_gguf.c_str());
             init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
                     encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
-                    vocoder_gguf, device_token2mel, device_vocoder, 5, 1.0f);
+                    vocoder_gguf, device_token2mel, device_vocoder, token2wav_n_timesteps, 1.0f);
             if (!init_ok && use_prompt_bundle) {
                 print_with_timestamp("Token2Wav: prompt_cache failed, fallback to prompt_bundle from %s\n", prompt_bundle_dir.c_str());
                 init_ok = ctx_omni->token2wav_session->init_from_prompt_bundle(
                         encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
-                        vocoder_gguf, device_token2mel, device_vocoder, 5, 1.0f);
+                        vocoder_gguf, device_token2mel, device_vocoder, token2wav_n_timesteps, 1.0f);
             }
             // Fallback to CPU
             if (!init_ok) {
@@ -3827,7 +3859,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 ctx_omni->token2wav_session = std::make_unique<omni::flow::Token2WavSession>();
                 init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
                         encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
-                        vocoder_gguf, "cpu", "cpu", 5, 1.0f);
+                        vocoder_gguf, "cpu", "cpu", token2wav_n_timesteps, 1.0f);
             }
             
             if (init_ok) {
@@ -8389,6 +8421,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         
         // Wait for queue to have data or thread to stop
         cv.wait(lock, [&] { return !queue.empty() || !t2w_thread_running || ctx_omni->break_event.load(); });
+        auto dequeue_time = std::chrono::steady_clock::now();
         
         if (!t2w_thread_running && queue.empty()) {
             break;
@@ -8406,9 +8439,15 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         bool is_chunk_end = false;  // 标记 TTS chunk 结束
         int received_round_idx = -1;  // 🔧 保存传入的 round_idx
         
+        std::chrono::steady_clock::time_point oldest_enqueue_time = dequeue_time;
+        bool have_enqueue_time = false;
         while (!queue.empty()) {
             T2WOut *t2w_out = queue.front();
             queue.pop();
+            if (!have_enqueue_time || t2w_out->enqueue_time < oldest_enqueue_time) {
+                oldest_enqueue_time = t2w_out->enqueue_time;
+                have_enqueue_time = true;
+            }
             
             new_tokens.insert(new_tokens.end(), t2w_out->audio_tokens.begin(), t2w_out->audio_tokens.end());
             is_final = is_final || t2w_out->is_final;  // 任何一个是 final 就是 final
@@ -8457,6 +8496,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         // Add new tokens to buffer
         size_t buffer_before = token_buffer.size();
         token_buffer.insert(token_buffer.end(), new_tokens.begin(), new_tokens.end());
+        const double queue_wait_ms = have_enqueue_time
+            ? std::chrono::duration<double, std::milli>(dequeue_time - oldest_enqueue_time).count()
+            : 0.0;
         
         // 🔧 [DEBUG] 打印收到的 token IDs (只打印前10个和后3个)
         if (new_tokens.size() > 0) {
@@ -8491,6 +8533,10 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         
         // Process windows using sliding window
         int process_count = 0;
+        const char * schedule_env = getenv("OMNI_T2W_GPU_SCHEDULE");
+        const bool wait_idle_schedule = ctx_omni->duplex_mode &&
+                                        schedule_env && std::string(schedule_env) == "wait_idle" &&
+                                        ctx_omni->token2wav_device_effective.find("gpu") != std::string::npos;
         while (token_buffer.size() >= min_process_threshold || (need_flush && !token_buffer.empty())) {
             // Determine how many tokens to process
             size_t process_size = std::min(token_buffer.size(), (size_t)WINDOW_SIZE);
@@ -8499,11 +8545,88 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             
             std::vector<int32_t> window(token_buffer.begin(), token_buffer.begin() + process_size);
             
-            // Time the inference
-            auto t2w_start = std::chrono::high_resolution_clock::now();
-            
-            std::vector<float> chunk_wav;
-            if (ctx_omni->token2wav_session->feed_window(window, is_last_window, chunk_wav)) {
+            double schedule_wait_ms = 0.0;
+            if (wait_idle_schedule) {
+                auto wait_start = std::chrono::steady_clock::now();
+                std::unique_lock<std::mutex> schedule_lock(ctx_omni->t2w_gpu_schedule_mtx);
+                schedule_wait_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - wait_start).count();
+                auto t2w_start = std::chrono::high_resolution_clock::now();
+                std::vector<float> chunk_wav;
+                OmniAtomicScope t2w_scope(ctx_omni->active_t2w_compute);
+                bool feed_ok = ctx_omni->token2wav_session->feed_window(window, is_last_window, chunk_wav);
+                auto t2w_end = std::chrono::high_resolution_clock::now();
+                double t2w_ms = std::chrono::duration<double, std::milli>(t2w_end - t2w_start).count();
+                schedule_lock.unlock();
+                if (!feed_ok) {
+                    LOG_ERR("T2W线程: feed_window 失败\n");
+                    break;
+                }
+                if (!chunk_wav.empty()) {
+                    // Write WAV file
+                    std::string wav_path = tts_wav_output_dir + "/wav_" + std::to_string(ctx_omni->wav_turn_base + wav_idx) + ".wav";
+                    
+                    const int16_t num_channels = 1;
+                    const int16_t bits_per_sample = 16;
+                    const int16_t block_align = num_channels * (bits_per_sample / 8);
+                    const int32_t byte_rate = sample_rate * block_align;
+                    
+                    std::vector<int16_t> pcm(chunk_wav.size());
+                    for (size_t i = 0; i < chunk_wav.size(); ++i) {
+                        float x = chunk_wav[i];
+                        if (!std::isfinite(x)) x = 0.0f;
+                        x = std::max(-1.0f, std::min(1.0f, x));
+                        pcm[i] = (int16_t)(x * 32767.0f);
+                    }
+                    
+                    uint32_t data_bytes = (uint32_t)(pcm.size() * sizeof(int16_t));
+                    uint32_t riff_size = 36u + data_bytes;
+                    
+                    FILE* f_wav = fopen(wav_path.c_str(), "wb");
+                    if (f_wav) {
+                        fwrite("RIFF", 1, 4, f_wav);
+                        fwrite(&riff_size, 4, 1, f_wav);
+                        fwrite("WAVE", 1, 4, f_wav);
+                        fwrite("fmt ", 1, 4, f_wav);
+                        uint32_t fmt_size = 16;
+                        uint16_t audio_format = 1;
+                        fwrite(&fmt_size, 4, 1, f_wav);
+                        fwrite(&audio_format, 2, 1, f_wav);
+                        fwrite(&num_channels, 2, 1, f_wav);
+                        fwrite(&sample_rate, 4, 1, f_wav);
+                        fwrite(&byte_rate, 4, 1, f_wav);
+                        fwrite(&block_align, 2, 1, f_wav);
+                        fwrite(&bits_per_sample, 2, 1, f_wav);
+                        fwrite("data", 1, 4, f_wav);
+                        fwrite(&data_bytes, 4, 1, f_wav);
+                        fwrite(pcm.data(), 1, data_bytes, f_wav);
+                        fclose(f_wav);
+                        
+                        float audio_duration = chunk_wav.size() / (float)sample_rate;
+                        float rtf = (float)(t2w_ms / 1000.0) / audio_duration;
+                        
+                        auto wav_complete_time = std::chrono::high_resolution_clock::now();
+                        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            wav_complete_time - ctx_omni->stream_decode_start_time).count();
+                        
+                        if (wav_idx == 0) {
+                            print_with_timestamp("🎉 首响时间 (First Audio Response): %lldms\n", (long long)elapsed_ms);
+                        }
+                        print_with_timestamp("T2W线程: wav_%d.wav | %.2fs audio | %.1fms inference | RTF=%.2f | t=%lldms | queue_wait=%.1fms schedule_wait=%.1fms active_prefill=%d active_decode=%d\n",
+                                            ctx_omni->wav_turn_base + wav_idx, audio_duration, t2w_ms, rtf, (long long)elapsed_ms,
+                                            queue_wait_ms, schedule_wait_ms,
+                                            ctx_omni->active_prefill.load(std::memory_order_relaxed),
+                                            ctx_omni->active_decode.load(std::memory_order_relaxed));
+                        wav_idx++;
+                    }
+                }
+            } else {
+                // Time the inference
+                auto t2w_start = std::chrono::high_resolution_clock::now();
+                
+                std::vector<float> chunk_wav;
+                OmniAtomicScope t2w_scope(ctx_omni->active_t2w_compute);
+                if (ctx_omni->token2wav_session->feed_window(window, is_last_window, chunk_wav)) {
                 auto t2w_end = std::chrono::high_resolution_clock::now();
                 double t2w_ms = std::chrono::duration<double, std::milli>(t2w_end - t2w_start).count();
                 
@@ -8557,13 +8680,17 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                         if (wav_idx == 0) {
                             print_with_timestamp("🎉 首响时间 (First Audio Response): %lldms\n", (long long)elapsed_ms);
                         }
-                        print_with_timestamp("T2W线程: wav_%d.wav | %.2fs audio | %.1fms inference | RTF=%.2f | t=%lldms\n",
-                                            ctx_omni->wav_turn_base + wav_idx, audio_duration, t2w_ms, rtf, (long long)elapsed_ms);
+                        print_with_timestamp("T2W线程: wav_%d.wav | %.2fs audio | %.1fms inference | RTF=%.2f | t=%lldms | queue_wait=%.1fms schedule_wait=%.1fms active_prefill=%d active_decode=%d\n",
+                                            ctx_omni->wav_turn_base + wav_idx, audio_duration, t2w_ms, rtf, (long long)elapsed_ms,
+                                            queue_wait_ms, schedule_wait_ms,
+                                            ctx_omni->active_prefill.load(std::memory_order_relaxed),
+                                            ctx_omni->active_decode.load(std::memory_order_relaxed));
                         wav_idx++;
                     }
                 }
             } else {
                 LOG_ERR("T2W线程: feed_window 失败\n");
+            }
             }
             
             // Slide window by CHUNK_SIZE (25), keep last PRE_LOOKAHEAD (3) for overlap
@@ -8666,6 +8793,11 @@ void t2w_thread_func(struct omni_context * ctx_omni, common_params *params) {
 }
 
 bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums) {
+    OmniAtomicScope prefill_scope(ctx_omni->active_prefill);
+    std::unique_lock<std::mutex> t2w_gpu_schedule_lock(ctx_omni->t2w_gpu_schedule_mtx, std::defer_lock);
+    if (omni_t2w_gpu_schedule_wait_idle_enabled(ctx_omni)) {
+        t2w_gpu_schedule_lock.lock();
+    }
     
     // 只有在新一轮开始时 (index == 0) 才需要等待上一轮 TTS 完成
     // 同一轮内的后续 prefill (index >= 1) 不需要等待
@@ -8979,6 +9111,11 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
 }
 
 bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int round_idx) {
+    OmniAtomicScope decode_scope(ctx_omni->active_decode);
+    std::unique_lock<std::mutex> t2w_gpu_schedule_lock(ctx_omni->t2w_gpu_schedule_mtx, std::defer_lock);
+    if (omni_t2w_gpu_schedule_wait_idle_enabled(ctx_omni)) {
+        t2w_gpu_schedule_lock.lock();
+    }
     // NOTE: 不再自动归档旧输出目录，因为这会导致同一 session 中每轮对话的输出被移走
     // 如果需要归档，可以在新 session 开始时（omni_init）手动调用
     // move_old_output_to_archive();

@@ -5765,7 +5765,13 @@ int main(int argc, char ** argv) {
         
         // GPU 配置
         int tts_gpu_layers = json_value(data, "tts_gpu_layers", 99);
-        std::string token2wav_device = json_value(data, "token2wav_device", std::string("gpu:1"));
+        std::string default_token2wav_device = "gpu:1";
+#if defined(__APPLE__)
+        if (duplex_mode) {
+            default_token2wav_device = "cpu";
+        }
+#endif
+        std::string token2wav_device = json_value(data, "token2wav_device", default_token2wav_device);
         
         // 🔧 [多实例支持] 可配置的输出目录
         std::string output_dir = json_value(data, "output_dir", std::string("./tools/omni/output"));

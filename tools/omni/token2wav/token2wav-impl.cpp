@@ -8934,7 +8934,14 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
                             const std::string & device_vocoder) {
     reset_stream();
 
-    constexpr int kDefaultThreads = 8;
+    int kDefaultThreads = 8;
+    if (const char * s = std::getenv("OMNI_T2W_THREADS")) {
+        const int n = std::atoi(s);
+        if (n > 0) {
+            kDefaultThreads = n;
+        }
+        std::fprintf(stderr, "Token2Wav.load_models: threads=%d (OMNI_T2W_THREADS=%s)\n", kDefaultThreads, s);
+    }
     if (!t2m_.load_model(encoder_gguf, flow_matching_gguf, flow_extra_gguf, device_token2mel, kDefaultThreads)) {
         LOG_ERROR( "Token2Wav.load_models: Token2Mel.load_model failed\n");
         models_loaded_ = false;

@@ -39,6 +39,7 @@ struct ggml_metal {
     bool use_fusion;
     bool use_concurrency;
     bool use_graph_optimize;
+    bool use_graph_optimize_cache;
 
     int debug_graph;
     int debug_fusion;
@@ -68,6 +69,7 @@ struct ggml_metal {
 
     // extra command buffers for things like getting, setting and copying tensors
     NSMutableArray * cmd_bufs_ext;
+    NSMutableDictionary * graph_optimize_cache;
 
     // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
     id<MTLCommandBuffer> cmd_buf_last;
@@ -144,6 +146,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     if (getenv("GGML_METAL_GRAPH_OPTIMIZE_DISABLE") != NULL) {
         res->use_graph_optimize = false;
     }
+    res->use_graph_optimize_cache = getenv("GGML_METAL_GRAPH_OPTIMIZE_CACHE_DISABLE") == NULL;
 
     memset(res->fuse_cnt, 0, sizeof(res->fuse_cnt));
 
@@ -151,6 +154,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, res->use_fusion         ? "true" : "false");
     GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
     GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
+    GGML_LOG_INFO("%s: use graph opt cache= %s\n", __func__, res->use_graph_optimize_cache ? "true" : "false");
 
     res->capture_next_compute = false;
     res->capture_started = false;
@@ -163,6 +167,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     }
 
     res->cmd_bufs_ext = [[NSMutableArray alloc] init];
+    res->graph_optimize_cache = [[NSMutableDictionary alloc] init];
 
     res->cmd_buf_last = nil;
 
@@ -188,6 +193,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     [ctx->cmd_bufs_ext removeAllObjects];
     [ctx->cmd_bufs_ext release];
+    [ctx->graph_optimize_cache removeAllObjects];
+    [ctx->graph_optimize_cache release];
 
     if (ctx->pipelines_ext) {
         ggml_metal_pipelines_free(ctx->pipelines_ext);
@@ -513,11 +520,44 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     return GGML_STATUS_SUCCESS;
 }
 
+static NSString * ggml_metal_graph_signature(struct ggml_cgraph * gf) {
+    NSMutableString * sig = [NSMutableString stringWithCapacity:(NSUInteger) (gf->n_nodes * 48)];
+    [sig appendFormat:@"%d:", gf->n_nodes];
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * node = gf->nodes[i];
+        if (node == NULL) {
+            [sig appendString:@"null;"];
+            continue;
+        }
+        [sig appendFormat:@"%p/%d/%d/%lld,%lld,%lld,%lld;",
+                          (const void *) node,
+                          (int) node->op,
+                          (int) node->type,
+                          (long long) node->ne[0],
+                          (long long) node->ne[1],
+                          (long long) node->ne[2],
+                          (long long) node->ne[3]];
+    }
+    return sig;
+}
+
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     //const int64_t t_start = ggml_time_us();
 
     if (ctx->use_graph_optimize) {
+        NSValue * key = ctx->use_graph_optimize_cache ? [NSValue valueWithPointer:gf] : nil;
+        NSString * sig = ctx->use_graph_optimize_cache ? ggml_metal_graph_signature(gf) : nil;
+        NSString * cached_sig = key ? [ctx->graph_optimize_cache objectForKey:key] : nil;
+        if (cached_sig && [cached_sig isEqualToString:sig]) {
+            if (ctx->debug_graph > 0) {
+                GGML_LOG_DEBUG("%s: graph optimize cache hit gf=%p n_nodes=%d\n", __func__, (void *) gf, gf->n_nodes);
+            }
+            return;
+        }
         ggml_graph_optimize(gf);
+        if (key) {
+            [ctx->graph_optimize_cache setObject:ggml_metal_graph_signature(gf) forKey:key];
+        }
     }
 
     //printf("%s: graph optimize took %.3f ms\n", __func__, (ggml_time_us() - t_start) / 1000.0);
