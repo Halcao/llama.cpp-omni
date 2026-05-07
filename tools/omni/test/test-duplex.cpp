@@ -301,6 +301,9 @@ int main(int argc, char ** argv) {
 #else
     std::string token2wav_device = "gpu";
 #endif
+    if (const char * v = std::getenv("OMNI_T2W_DEVICE")) {
+        if (*v) token2wav_device = v;
+    }
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];

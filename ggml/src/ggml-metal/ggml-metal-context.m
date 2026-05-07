@@ -98,10 +98,8 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
     GGML_LOG_INFO("%s: picking default device: %s\n", __func__, [[res->device name] UTF8String]);
 
-    // TODO: would it be better to have one queue for the backend and one queue for the device?
-    //       the graph encoders and async ops would use the backend queue while the sync ops would use the device queue?
-    //res->queue = [device newCommandQueue]; [TAG_QUEUE_PER_BACKEND]
-    res->queue = ggml_metal_device_get_queue(dev);
+    // Per-backend queue: allows concurrent GPU execution between independent backends
+    res->queue = [res->device newCommandQueue];
     if (res->queue == nil) {
         GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
         return NULL;
