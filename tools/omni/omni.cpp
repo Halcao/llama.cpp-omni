@@ -3426,6 +3426,11 @@ static bool omni_t2w_gpu_schedule_wait_idle_enabled(const omni_context * ctx_omn
            ctx_omni->token2wav_device_effective.find("gpu") != std::string::npos;
 }
 
+static bool omni_t2w_gpu_needs_prefill_exclusion(const omni_context * ctx_omni) {
+    return ctx_omni && ctx_omni->duplex_mode &&
+           ctx_omni->token2wav_device_effective.find("gpu") != std::string::npos;
+}
+
 // 读取 omni_output 互斥
 std::mutex buffer_mutex;
 
@@ -8537,6 +8542,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         const bool wait_idle_schedule = ctx_omni->duplex_mode &&
                                         schedule_env && std::string(schedule_env) == "wait_idle" &&
                                         ctx_omni->token2wav_device_effective.find("gpu") != std::string::npos;
+        const bool yield_to_prefill = ctx_omni->duplex_mode &&
+                                      ctx_omni->token2wav_device_effective.find("gpu") != std::string::npos &&
+                                      !wait_idle_schedule;
         while (token_buffer.size() >= min_process_threshold || (need_flush && !token_buffer.empty())) {
             // Determine how many tokens to process
             size_t process_size = std::min(token_buffer.size(), (size_t)WINDOW_SIZE);
@@ -8621,6 +8629,16 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                     }
                 }
             } else {
+                // Yield to vision/audio prefill to avoid FA kernel GPU contention
+                if (yield_to_prefill) {
+                    auto wait_start = std::chrono::steady_clock::now();
+                    while (t2w_thread_running &&
+                           ctx_omni->active_prefill.load(std::memory_order_relaxed) > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                    schedule_wait_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - wait_start).count();
+                }
                 // Time the inference
                 auto t2w_start = std::chrono::high_resolution_clock::now();
                 
