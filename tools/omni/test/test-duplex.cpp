@@ -383,6 +383,15 @@ int main(int argc, char ** argv) {
     params.n_ctx = n_ctx;
     params.n_gpu_layers = n_gpu_layers;
 
+    // 🔧 [bit-exact A/B] 固定 LLM / TTS 采样种子，配合 token2wav 中已有的 mt19937(42)
+    // 让两次独立进程产生完全相同的输出（A/B 对比可用 md5 验证）
+    {
+        const char * seed_env = std::getenv("OMNI_SAMPLER_SEED");
+        uint32_t     seed     = seed_env ? (uint32_t) std::strtoul(seed_env, nullptr, 10) : 42u;
+        params.sampling.seed  = seed;
+        printf("  Sampler seed: %u (env OMNI_SAMPLER_SEED to override)\n", seed);
+    }
+
     std::string tts_bin_dir = get_parent_dir(paths.tts);
 
     common_init();
