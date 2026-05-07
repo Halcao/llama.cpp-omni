@@ -590,19 +590,20 @@ ggml_tensor * fmAttention::build_forward_chunk_graph(ggml_context * ctx,
         k_total = fm_attn_tail_view_time_dim(ctx, k_total, max_t_cache);
         v_total = fm_attn_tail_view_time_dim(ctx, v_total, max_t_cache);
     }
-    ggml_tensor * q_flat = fm_attn_flatten_heads_qk(ctx, q_heads, D, dt, B, H);
-    const int64_t T_eff  = k_total->ne[2];
-    ggml_tensor * k_flat = fm_attn_flatten_heads_qk(ctx, k_total, D, T_eff, B, H);
-    ggml_tensor * v_flat = fm_attn_flatten_heads_v(ctx, v_total, D, T_eff, B, H);
-    ggml_tensor * mask_bh = nullptr;
+    // Flash Attention: q/k/v_heads are [D, H, T, B], FA expects [D, T, H, B]
+    ggml_tensor * q_fa = ggml_permute(ctx, q_heads, 0, 2, 1, 3);
+    const int64_t T_eff = k_total->ne[2];
+    ggml_tensor * k_fa = ggml_permute(ctx, k_total, 0, 2, 1, 3);
+    ggml_tensor * v_fa = ggml_permute(ctx, v_total, 0, 2, 1, 3);
+    ggml_tensor * fa_mask = nullptr;
     if (attn_mask != nullptr) {
-        mask_bh = fm_attn_prepare_attn_mask(ctx, attn_mask, T_eff, dt, B, H);
+        fa_mask = ggml_reshape_4d(ctx, attn_mask, T_eff, dt, 1, B);
     }
-    ggml_tensor * scores = fm_attn_mul_mat_checked(ctx, k_flat, q_flat, "chunk/kq");
-    scores               = ggml_scale(ctx, scores, fm_attn_attn_scale(D));
-    ggml_tensor * probs = ggml_soft_max_ext(ctx, scores, mask_bh, 1.0f, 0.0f);
-    ggml_tensor * context = fm_attn_mul_mat_checked(ctx, v_flat, probs, "chunk/context");
-    ggml_tensor * merged = fm_attn_merge_heads_to_channels(ctx, context, D, H, dt, B);
+    const float fa_scale = fm_attn_attn_scale(D);
+    ggml_tensor * fa_out = ggml_flash_attn_ext(ctx, q_fa, k_fa, v_fa, fa_mask, fa_scale, 0.0f, 0.0f);
+    ggml_flash_attn_ext_set_prec(fa_out, GGML_PREC_F32);
+    // FA output: [D, H, dt, B] contiguous → reshape to [D*H, dt, B]
+    ggml_tensor * merged = ggml_reshape_3d(ctx, fa_out, (int64_t) D * H, dt, B);
     ggml_tensor * y      = build_linear(ctx, merged, proj_weight_, proj_bias_);
     if (new_att_cache) {
         *new_att_cache = fm_attn_build_new_att_cache(ctx, k_total, v_total);
